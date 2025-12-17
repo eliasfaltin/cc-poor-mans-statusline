@@ -16,35 +16,82 @@ branch=$(git -C "$cwd" branch --show-current 2>/dev/null)
 dir_name=$(basename "$cwd")
 
 # ============================================
+# OS DETECTION
+# ============================================
+if [[ "$OSTYPE" == "darwin"* ]]; then
+    IS_MACOS=true
+else
+    IS_MACOS=false
+fi
+
+# Cross-platform date parsing: ISO timestamp to epoch
+# Args: $1 = cleaned ISO timestamp (no TZ suffix)
+parse_iso_to_epoch() {
+    local ts_clean="$1"
+    if $IS_MACOS; then
+        TZ=UTC date -j -f "%Y-%m-%dT%H:%M:%S" "$ts_clean" "+%s" 2>/dev/null
+    else
+        TZ=UTC date -d "$ts_clean" "+%s" 2>/dev/null
+    fi
+}
+
+# Cross-platform date formatting from epoch
+# Args: $1 = epoch, $2 = format string
+format_from_epoch() {
+    local epoch="$1"
+    local fmt="$2"
+    if $IS_MACOS; then
+        date -r "$epoch" "$fmt" 2>/dev/null
+    else
+        date -d "@$epoch" "$fmt" 2>/dev/null
+    fi
+}
+
+# ============================================
+# COLOR DEFINITIONS (60/30/10 rule)
+# ============================================
+# 10% - Pop color for model name
+POP="\033[36m"        # color 6 (cyan)
+
+# 30% - Muted for separators, dim for reset times
+MUTED="\033[38;5;8m"  # color 8 (gray)
+DIM="\033[2m"         # dim attribute
+
+# Status colors (traditional meaning)
+GREEN="\033[32m"      # ≤50%
+YELLOW="\033[33m"     # 51-80%
+RED="\033[31m"        # >80%
+
+RST="\033[0m"
+
+# ============================================
 # HELPER FUNCTIONS
 # ============================================
 
-# Function to calculate visible length (strip ANSI codes)
-visible_length() {
-    local string="$1"
-    # Remove ANSI escape sequences (both \033 and \x1b formats) and count characters
-    local clean
-    clean=$(printf "%b" "$string" | sed $'s/\033\[[0-9;]*m//g')
-    echo "${#clean}"
+# Color a percentage based on value (green/yellow/red) with warning indicator
+color_pct() {
+    local pct=$1
+    local warn=""
+    [ "$pct" -gt 80 ] && warn="${RED}⚠${RST}"
+    if [ "$pct" -le 50 ]; then
+        printf "${GREEN}%d%%${RST}%s" "$pct" "$warn"
+    elif [ "$pct" -le 80 ]; then
+        printf "${YELLOW}%d%%${RST}%s" "$pct" "$warn"
+    else
+        printf "${RED}%d%%${RST}%s" "$pct" "$warn"
+    fi
 }
 
-# Powerline arrow character (U+E0B0)
-PL_ARROW=""
-
-# Powerline segment: bg color, fg color, text, next segment's bg color
-# Uses 256-color ANSI codes
-pl_segment() {
-    local bg=$1 fg=$2 text=$3 next_bg=$4
-    # Background + foreground for text, then transition arrow
-    printf "\033[48;5;%dm\033[38;5;%dm %s \033[48;5;%dm\033[38;5;%dm%s" \
-        "$bg" "$fg" "$text" "$next_bg" "$bg" "$PL_ARROW"
+# Strip ANSI escape codes from string
+strip_ansi() {
+    printf "%s" "$1" | sed $'s/\033\\[[0-9;]*m//g'
 }
 
-# Final powerline segment (no arrow, just reset)
-pl_segment_end() {
-    local bg=$1 fg=$2 text=$3
-    printf "\033[48;5;%dm\033[38;5;%dm %s \033[0m\033[38;5;%dm%s\033[0m" \
-        "$bg" "$fg" "$text" "$bg" "$PL_ARROW"
+# Get visible length of string (excluding ANSI codes)
+visible_len() {
+    local stripped
+    stripped=$(strip_ansi "$1")
+    echo ${#stripped}
 }
 
 # ============================================
@@ -66,9 +113,9 @@ format_countdown() {
     local ts_clean
     ts_clean=$(echo "$iso_ts" | sed 's/+00:00$//' | sed 's/Z$//' | sed 's/\.[0-9]*//')
 
-    # Parse ISO timestamp to epoch (macOS format) - use TZ=UTC since API returns UTC times
+    # Parse ISO timestamp to epoch - use TZ=UTC since API returns UTC times
     local reset_epoch
-    reset_epoch=$(TZ=UTC date -j -f "%Y-%m-%dT%H:%M:%S" "$ts_clean" "+%s" 2>/dev/null)
+    reset_epoch=$(parse_iso_to_epoch "$ts_clean")
 
     if [ -z "$reset_epoch" ]; then
         echo ""
@@ -124,7 +171,7 @@ format_absolute_time() {
 
     # Parse as UTC to get correct epoch, then format in local time
     local epoch
-    epoch=$(TZ=UTC date -j -f "%Y-%m-%dT%H:%M:%S" "$ts_clean" "+%s" 2>/dev/null)
+    epoch=$(parse_iso_to_epoch "$ts_clean")
 
     if [ -z "$epoch" ]; then
         echo ""
@@ -135,18 +182,18 @@ format_absolute_time() {
     if [ "$type" = "5h" ]; then
         # Short-term: show time like "6pm" or "6:30pm"
         local mins
-        mins=$(date -r "$epoch" "+%M" 2>/dev/null)
+        mins=$(format_from_epoch "$epoch" "+%M")
         local result
         if [ "$mins" = "00" ]; then
-            result=$(date -r "$epoch" "+%-I%p" 2>/dev/null)
+            result=$(format_from_epoch "$epoch" "+%-I%p")
         else
-            result=$(date -r "$epoch" "+%-I:%M%p" 2>/dev/null)
+            result=$(format_from_epoch "$epoch" "+%-I:%M%p")
         fi
         # Convert to lowercase and remove periods (AM/PM → am/pm)
         echo "$result" | tr '[:upper:]' '[:lower:]' | sed 's/\.//g'
     else
         # Long-term: show date like "Dec 5"
-        date -r "$epoch" "+%b %-d" 2>/dev/null
+        format_from_epoch "$epoch" "+%b %-d"
     fi
 }
 
@@ -266,48 +313,6 @@ get_usage() {
     fi
 }
 
-# Function to format percentage with color coding
-format_percentage() {
-    local percentage=$1
-
-    # Convert percentage to integer
-    local pct_int=${percentage%.*}
-
-    # Choose color based on percentage
-    local color
-    if [ "$pct_int" -le 50 ]; then
-        color="\033[1;32m"  # Green
-    elif [ "$pct_int" -le 80 ]; then
-        color="\033[1;33m"  # Yellow
-    else
-        color="\033[1;31m"  # Red
-    fi
-
-    # Return colored percentage only (no bar)
-    printf "${color}%d%%\033[0m" "$pct_int"
-}
-
-# Function to format a model's usage percentage
-# Args: $1 = model name (e.g., "Opus"), $2 = percentage (or "null")
-format_model_usage() {
-    local model_name=$1
-    local percentage=$2
-
-    # Natural formatting without fixed width
-    local formatted_name="${model_name}:"
-
-    # Handle null values
-    if [ "$percentage" = "null" ] || [ -z "$percentage" ]; then
-        # Gray color for null/unavailable
-        printf "%s \033[1;30m--\033[0m" "$formatted_name"
-    else
-        # Normal color-coded percentage
-        local pct_formatted
-        pct_formatted=$(format_percentage "$percentage")
-        printf "%s %s" "$formatted_name" "$pct_formatted"
-    fi
-}
-
 # Function to get usage data as associative-style output
 # Returns: five_hour seven_day seven_day_opus seven_day_sonnet five_hour_resets seven_day_resets
 get_usage_data() {
@@ -387,14 +392,14 @@ calculate_context_tokens() {
     echo "$context_tokens"
 }
 
-# Function to format context display (returns string)
-format_context() {
+# Function to get context data (returns "tokens_formatted percentage" e.g., "35K 18")
+get_context_data() {
     # Extract transcript path from input
     local transcript_path
     transcript_path=$(echo "$input" | jq -r '.transcript_path // empty')
 
     if [ -z "$transcript_path" ]; then
-        echo ""  # Return empty string if no transcript
+        echo ""
         return
     fi
 
@@ -403,7 +408,7 @@ format_context() {
     context_tokens=$(calculate_context_tokens "$transcript_path")
 
     if [ -z "$context_tokens" ] || [ "$context_tokens" -eq 0 ]; then
-        echo ""  # Return empty string if no context data
+        echo ""
         return
     fi
 
@@ -415,152 +420,62 @@ format_context() {
     local formatted_tokens
     formatted_tokens=$(format_token_count "$context_tokens")
 
-    # Check if approaching auto-compact threshold (> 80%)
-    local warning=""
-    if [ "$context_tokens" -gt "$AUTO_COMPACT_THRESHOLD" ]; then
-        warning=" ⚠️"
-    fi
-
-    # Build and return context string
-    local ctx_pct
-    ctx_pct=$(format_percentage "$percentage")
-    printf "CTX: %s %s%s" "$formatted_tokens" "$ctx_pct" "$warning"
+    # Return space-separated: "35K 18"
+    printf "%s %d" "$formatted_tokens" "$percentage"
 }
 
 # ============================================
-# BUILD THE POWERLINE STATUS LINE
+# BUILD THE STATUS LINE (fixed 2-row layout)
 # ============================================
-
-# Color definitions (256-color palette)
-C_MAGENTA=5    # Model, Opus
-C_YELLOW=3     # Project
-C_GREEN=2      # Branch
-C_CYAN=6       # Usage limits
-C_BLUE=4       # Reset times, Sonnet
-C_GRAY=8       # Context
-C_WHITE=15     # Light text
-C_BLACK=0      # Dark text
 
 # Shorten model name (e.g., "claude-sonnet-4-5-20250929" → "sonnet-4-5")
 short_model=$(echo "$model_name" | sed 's/^claude-//' | sed 's/-[0-9]\{8\}$//')
 
-# ============================================
-# ROW 1: Model → Project → Branch
-# ============================================
-row1=""
-if [ -n "$branch" ]; then
-    row1=$(pl_segment $C_MAGENTA $C_WHITE "$short_model" $C_YELLOW)
-    row1="${row1}$(pl_segment $C_YELLOW $C_BLACK "$dir_name" $C_GREEN)"
-    row1="${row1}$(pl_segment_end $C_GREEN $C_BLACK "$branch")"
-else
-    row1=$(pl_segment $C_MAGENTA $C_WHITE "$short_model" $C_YELLOW)
-    row1="${row1}$(pl_segment_end $C_YELLOW $C_BLACK "$dir_name")"
+# Row 1: dir/branch · model (context)
+row1="${dir_name}"
+[ -n "$branch" ] && row1="${row1}/${branch}"
+row1="${row1} ${MUTED}·${RST} ${POP}${short_model}${RST}"
+
+ctx_data=$(get_context_data)
+if [ -n "$ctx_data" ]; then
+    ctx_tokens=$(echo "$ctx_data" | awk '{print $1}')
+    ctx_pct=$(echo "$ctx_data" | awk '{print $2}')
+    row1="${row1} (${ctx_tokens} $(color_pct $ctx_pct))"
 fi
+
 printf "%b\n" "$row1"
 
-# ============================================
-# ROW 2: Usage Limits with Reset Times
-# ============================================
+# Row 2: 5h | 7d · Opus | Sonnet
 usage_data=$(get_usage_data)
 if [ -n "$usage_data" ]; then
     read -r five_hour seven_day seven_day_opus seven_day_sonnet five_hour_resets seven_day_resets <<< "$usage_data"
 
     if [ -n "$five_hour" ] && [ "$five_hour" != "null" ]; then
-        # Format 5h percentage
         five_h_int=${five_hour%.*}
-
-        # Build 5h reset info
         five_h_countdown=$(format_countdown "$five_hour_resets" "5h")
         five_h_absolute=$(format_absolute_time "$five_hour_resets" "5h")
 
-        row2=""
+        row2="${RST}5h $(color_pct $five_h_int)"
+        [ -n "$five_h_countdown" ] && [ -n "$five_h_absolute" ] && row2="${row2} ${MUTED}${five_h_countdown}@${five_h_absolute}${RST}"
+
         if [ "$seven_day" != "null" ] && [ -n "$seven_day" ]; then
-            # Full display: 5h and 7d
             seven_d_int=${seven_day%.*}
             seven_d_countdown=$(format_countdown "$seven_day_resets" "7d")
             seven_d_absolute=$(format_absolute_time "$seven_day_resets" "7d")
 
-            # Build 5h segment
-            if [ -n "$five_h_countdown" ] && [ -n "$five_h_absolute" ]; then
-                row2=$(pl_segment $C_CYAN $C_BLACK "5h ${five_h_int}%" $C_BLUE)
-                row2="${row2}$(pl_segment $C_BLUE $C_WHITE "${five_h_countdown} @ ${five_h_absolute}" $C_CYAN)"
-            else
-                row2=$(pl_segment $C_CYAN $C_BLACK "5h ${five_h_int}%" $C_CYAN)
-            fi
+            row2="${row2} ${MUTED}|${RST} ${RST}7d $(color_pct $seven_d_int)"
+            [ -n "$seven_d_countdown" ] && [ -n "$seven_d_absolute" ] && row2="${row2} ${MUTED}${seven_d_countdown}@${seven_d_absolute}${RST}"
 
-            # Build 7d segment
-            if [ -n "$seven_d_countdown" ] && [ -n "$seven_d_absolute" ]; then
-                row2="${row2}$(pl_segment $C_CYAN $C_BLACK "7d ${seven_d_int}%" $C_BLUE)"
-                row2="${row2}$(pl_segment_end $C_BLUE $C_WHITE "${seven_d_countdown} @ ${seven_d_absolute}")"
+            # Add Opus | Sonnet
+            opus_int=${seven_day%.*}
+            if [ "$seven_day_sonnet" != "null" ] && [ -n "$seven_day_sonnet" ]; then
+                sonnet_int=${seven_day_sonnet%.*}
             else
-                row2="${row2}$(pl_segment_end $C_CYAN $C_BLACK "7d ${seven_d_int}%")"
+                sonnet_int=${seven_day%.*}
             fi
-        else
-            # Basic tier: only 5h
-            if [ -n "$five_h_countdown" ] && [ -n "$five_h_absolute" ]; then
-                row2=$(pl_segment $C_CYAN $C_BLACK "5h ${five_h_int}%" $C_BLUE)
-                row2="${row2}$(pl_segment_end $C_BLUE $C_WHITE "${five_h_countdown} @ ${five_h_absolute}")"
-            else
-                row2=$(pl_segment_end $C_CYAN $C_BLACK "5h ${five_h_int}%")
-            fi
+            row2="${row2} ${MUTED}·${RST} ${RST}Opus $(color_pct $opus_int) ${MUTED}|${RST} ${RST}Sonnet $(color_pct $sonnet_int)"
         fi
 
         printf "%b\n" "$row2"
     fi
-fi
-
-# ============================================
-# ROW 3: Model Limits + Context
-# ============================================
-row3=""
-has_row3=false
-
-# Model-specific limits (only if 7d data exists)
-if [ -n "$usage_data" ]; then
-    read -r five_hour seven_day seven_day_opus seven_day_sonnet five_hour_resets seven_day_resets <<< "$usage_data"
-
-    if [ "$seven_day" != "null" ] && [ -n "$seven_day" ]; then
-        has_row3=true
-        # Opus uses overall 7d
-        opus_int=${seven_day%.*}
-
-        # Sonnet: use dedicated limit if available
-        if [ "$seven_day_sonnet" != "null" ] && [ -n "$seven_day_sonnet" ]; then
-            sonnet_int=${seven_day_sonnet%.*}
-        else
-            sonnet_int=${seven_day%.*}
-        fi
-
-        row3=$(pl_segment $C_MAGENTA $C_WHITE "Opus ${opus_int}%" $C_BLUE)
-        # Check if context will follow (peek ahead)
-        ctx_check=$(format_context)
-        if [ -n "$ctx_check" ]; then
-            row3="${row3}$(pl_segment $C_BLUE $C_WHITE "Sonnet ${sonnet_int}%" $C_GRAY)"
-        else
-            row3="${row3}$(pl_segment_end $C_BLUE $C_WHITE "Sonnet ${sonnet_int}%")"
-        fi
-    fi
-fi
-
-# Context usage
-context_result=$(format_context)
-if [ -n "$context_result" ]; then
-    # Extract just the values from the formatted context
-    ctx_tokens=$(echo "$context_result" | sed 's/CTX: //' | awk '{print $1}')
-    ctx_pct=$(echo "$context_result" | grep -oE '[0-9]+%')
-    ctx_warning=""
-    if echo "$context_result" | grep -q "⚠️"; then
-        ctx_warning=" ⚠️"
-    fi
-
-    if [ "$has_row3" = true ]; then
-        row3="${row3}$(pl_segment_end $C_GRAY $C_WHITE "CTX ${ctx_tokens} ${ctx_pct}${ctx_warning}")"
-    else
-        has_row3=true
-        row3=$(pl_segment_end $C_GRAY $C_WHITE "CTX ${ctx_tokens} ${ctx_pct}${ctx_warning}")
-    fi
-fi
-
-if [ "$has_row3" = true ]; then
-    printf "%b\n" "$row3"
 fi
